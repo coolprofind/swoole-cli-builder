@@ -1,0 +1,183 @@
+name: Build swoole-cli
+
+on:
+  workflow_dispatch:
+    inputs:
+      php_version:
+        description: 'Target PHP version (e.g. 8.5.14, 8.4.29, latest-8.5, latest-8.4)'
+        required: true
+        default: '8.5.14'
+        type: string
+      swoole_cli_ref:
+        description: 'swoole/swoole-cli git branch, tag, or commit SHA'
+        required: true
+        default: 'main'
+        type: string
+      extensions:
+        description: 'Extra extensions passed to prepare.php'
+        required: false
+        default: '+inotify +mongodb +xlswriter'
+        type: string
+      arch:
+        description: 'Target Linux architecture'
+        required: true
+        default: 'x86_64'
+        type: choice
+        options:
+          - x86_64
+          - aarch64
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build static swoole-cli (${{ inputs.arch }})
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 180
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+        with:
+          path: builder-repo
+
+      - name: Resolve and validate PHP version
+        id: resolve_php
+        env:
+          INPUT_PHP_VERSION: ${{ inputs.php_version }}
+        run: |
+          set -euo pipefail
+          PHP_VER="${INPUT_PHP_VERSION}"
+          if [[ "$PHP_VER" =~ ^latest-(8\.[0-9]+)$ ]]; then
+            SERIES="${BASH_REMATCH[1]}"
+            PHP_VER="$(curl -fsSL "https://www.php.net/releases/index.php?json&version=${SERIES}" | jq -r '.version')"
+          fi
+
+          if [[ ! "$PHP_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Invalid php_version '${PHP_VER}'. Use X.Y.Z (e.g. 8.5.14) or latest-8.5 / latest-8.4."
+            exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          PHP_VERSION_ID=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+
+          if (( PHP_VERSION_ID >= 80600 )); then
+            echo "::error::PHP ${PHP_VER} (PHP_VERSION_ID=${PHP_VERSION_ID}) exceeds Swoole ceiling (< 80600)."
+            exit 1
+          fi
+          if (( PHP_VERSION_ID < 80100 )); then
+            echo "::error::PHP ${PHP_VER} (PHP_VERSION_ID=${PHP_VERSION_ID}) is below minimum supported PHP 8.1.0."
+            exit 1
+          fi
+
+          echo "Resolved PHP version: ${PHP_VER} (PHP_VERSION_ID=${PHP_VERSION_ID})"
+          echo "php_version=${PHP_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout swoole/swoole-cli
+        uses: actions/checkout@v4
+        with:
+          repository: swoole/swoole-cli
+          ref: ${{ inputs.swoole_cli_ref }}
+          path: swoole-cli
+
+      - name: Cache compiled static libraries and source pool
+        uses: actions/cache@v4
+        with:
+          path: |
+            cache/usr-local-swoole-cli
+            swoole-cli/pool
+          # Keyed strictly on library definitions so stale .pc/.la flags never leak across upgrades
+          key: swoole-cli-libs-${{ inputs.arch }}-alpine318-${{ hashFiles('swoole-cli/sapi/src/builder/library/**') }}
+
+      - name: Prepare workspace directories
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/cache/usr-local-swoole-cli"
+          mkdir -p "${GITHUB_WORKSPACE}/output"
+          chmod +x "${GITHUB_WORKSPACE}/builder-repo/scripts/build-swoole-cli.sh"
+
+      - name: Build static swoole-cli inside Alpine 3.18 container
+        env:
+          TARGET_PHP_VERSION: ${{ steps.resolve_php.outputs.php_version }}
+          TARGET_EXTENSIONS: ${{ inputs.extensions }}
+          TARGET_ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/swoole-cli:/work" \
+            -v "${GITHUB_WORKSPACE}/builder-repo/scripts:/scripts:ro" \
+            -v "${GITHUB_WORKSPACE}/cache/usr-local-swoole-cli:/usr/local/swoole-cli" \
+            -v "${GITHUB_WORKSPACE}/output:/output" \
+            -e PHP_VERSION="${TARGET_PHP_VERSION}" \
+            -e EXTENSIONS="${TARGET_EXTENSIONS}" \
+            -e ARCH="${TARGET_ARCH}" \
+            -e WORKDIR="/work" \
+            -e OUTPUT_DIR="/output" \
+            alpine:3.18 \
+            /bin/sh -euxc "apk add --no-cache bash && exec bash /scripts/build-swoole-cli.sh"
+
+      - name: Fix ownership on container-written files
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" \
+            "${GITHUB_WORKSPACE}/cache/usr-local-swoole-cli" \
+            "${GITHUB_WORKSPACE}/swoole-cli/pool" \
+            "${GITHUB_WORKSPACE}/output" || true
+
+      - name: Load build metadata and verify checksums
+        id: meta
+        run: |
+          set -euo pipefail
+          source "${GITHUB_WORKSPACE}/output/build-meta.env"
+          {
+            echo "swoole_version=${SWOOLE_VERSION}"
+            echo "php_version=${PHP_VERSION}"
+            echo "openssl_version=${OPENSSL_VERSION}"
+            echo "arch_label=${ARCH_LABEL}"
+            echo "extensions=${EXTENSIONS}"
+            echo "swoole_cli_commit=${SWOOLE_CLI_COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+
+          cd "${GITHUB_WORKSPACE}/output"
+          sha256sum -c sha256sums.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.swoole_version }}-php${{ steps.meta.outputs.php_version }}
+          name: swoole-cli v${{ steps.meta.outputs.swoole_version }} (PHP ${{ steps.meta.outputs.php_version }})
+          make_latest: true
+          body: |
+            ## Static `swoole-cli` Build
+
+            - **Swoole**: `${{ steps.meta.outputs.swoole_version }}` (ZTS)
+            - **PHP**: `${{ steps.meta.outputs.php_version }}`
+            - **OpenSSL**: `${{ steps.meta.outputs.openssl_version }}`
+            - **Architecture**: `linux-${{ steps.meta.outputs.arch_label }}` (`${{ inputs.arch }}`, Alpine 3.18 musl static)
+            - **Extra Extensions**: `${{ steps.meta.outputs.extensions }}`
+            - **Upstream `swoole/swoole-cli`**: `${{ inputs.swoole_cli_ref }}` (`${{ steps.meta.outputs.swoole_cli_commit }}`)
+
+            ### Verify & Install
+            ```bash
+            sha256sum -c sha256sums.txt
+            tar -xJf swoole-cli-v${{ steps.meta.outputs.swoole_version }}-php${{ steps.meta.outputs.php_version }}-linux-${{ steps.meta.outputs.arch_label }}.tar.xz
+            ./swoole-cli -v && ./swoole-cli -m
+            ```
+          files: |
+            output/*.tar.xz
+            output/sha256sums.txt
