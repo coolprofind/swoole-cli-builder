@@ -345,8 +345,8 @@ main() {
 
     cd "$WORKDIR"
 
-    # Ensure build directories exist and are writable
-    mkdir -p "${WORKDIR}/thirdparty" "${WORKDIR}/var" "${WORKDIR}/pool" "${WORKDIR}/bin"
+    # Ensure build directories (including pool subdirs required by prepare.php) exist and are writable
+    mkdir -p "${WORKDIR}/thirdparty" "${WORKDIR}/var" "${WORKDIR}/pool/ext" "${WORKDIR}/pool/lib" "${WORKDIR}/pool/php-tar" "${WORKDIR}/pool/native" "${WORKDIR}/bin"
     chmod -R u+rwX "${WORKDIR}/thirdparty" "${WORKDIR}/var" "${WORKDIR}/pool" "${WORKDIR}/bin"
 
     # Ensure bootstrap tools exist before setup-php-runtime.sh (runs before alpine-init.sh)
